@@ -22,15 +22,26 @@
 //    when the core takes it
 //  - refresh and DMA grant (SEL = 01 / 11) are ignored
 //
-// Reset (vm_dclo, "DC low"): the supply is not valid, the core is restarted cold at once and the bus
-// cycle in progress is aborted (wbm_cyc_o / wbm_stb_o are negated while vm_dclo is asserted). RAS and CAS
-// are not used for that: with SRAM there is no DRAM to refresh. The T-11 core can deadlock in its start
-// sequence when DCLO catches it while it runs the (microcoded) DRAM refresh task: that task needs CAS, the
-// core issues no CAS while its BCLR output is asserted, and BCLR is cleared only by the microcode that
-// follows the refresh task. So the cold restart is supervised: after vm_dclo is released the core has to
-// clear BCLR (vm_init) within RESTART_CLKS clocks (the normal start takes about 300), otherwise another
-// DCLO pulse of 8 clocks is given to the core, until it starts. The supervision is armed only after a
-// DCLO, so the long BCLR pulse of a RESET instruction is never taken for a deadlock.
+// Reset (vm_dclo, "DC low"). The T-11 core deadlocks in its start sequence if DCLO catches it while it runs
+// the microcoded DRAM refresh task: that task needs CAS, the core issues no CAS while its BCLR output is
+// asserted, and BCLR is cleared only by the microcode that follows the refresh task. Two implementations of
+// the workaround are selected at compile time:
+//
+//  default (no define): cold restart at once, RAS and CAS are not used (with SRAM there is no DRAM to
+//      refresh). DCLO aborts the bus cycle in progress (wbm_cyc_o is negated while vm_dclo is asserted).
+//      The restart is supervised: after vm_dclo is released the core has to clear BCLR (vm_init) within
+//      RESTART_CLKS clocks (the normal start takes about 300), otherwise another DCLO pulse of 8 clocks is
+//      given to the core, until it starts. The supervision is armed only after a DCLO, so the long BCLR pulse
+//      of a RESET instruction is never taken for a deadlock.
+//
+//  `define T11_WB_DCLO_HOLDOFF: DCLO is held off until the bus cycle is over. The request is latched and
+//      applied to the core only in the first clocks after a bus cycle has ended (RAS and CAS negated for 1..3
+//      clocks), when the next cycle is farthest away (waiting for an idle bus alone is not enough, a DCLO late
+//      in the idle gap deadlocks the core as well), or after 255 clocks of waiting. It is held for at least 8
+//      clocks and released when vm_dclo is released. The bus cycle in progress is not aborted. The reset is
+//      delayed by a few bus cycles, a DCLO pulse shorter than that is not lost. This variant is only a partial
+//      workaround: in the pin-level scan of DCLO arrival phases it left 0 of 30 phases stuck with a `BR .` loop
+//      but 4 of 30 with the T-11 test program (the default variant: 0 of 30 in both).
 //
 // Interrupt inputs are the T-11 native ones (all active high):
 //    t11_halt    - supervisor exception (HLT)
@@ -97,7 +108,9 @@ assign addr_ph = ~ras_n & cas_n;
 assign data_ph = ~ras_n & ~cas_n & pi & ~sel[1];
 assign int_ph  = addr_ph & sel[1] & ~sel[0];
 
-assign wbm_cyc_o = data_ph & ~done & ~vm_dclo;
+wire           cyc_abort;              // DCLO aborts the bus cycle (see below)
+
+assign wbm_cyc_o = data_ph & ~done & ~cyc_abort;
 assign wbm_stb_o = wbm_cyc_o;
 assign wbm_ack   = wbm_stb_o & wbm_ack_i;
 assign wbm_we_o  = ~(wb_n[0] & wb_n[1]);
@@ -119,12 +132,63 @@ assign ad_in     = sel[1] ? {8'h00, wbi_dat_i[7:0]} : dat;
 
 //______________________________________________________________________________
 //
+`ifdef T11_WB_DCLO_HOLDOFF
+//
+// DCLO hold-off: apply the reset to the core only right after a bus cycle
+//
+reg            dclo_cpu = 1'b1;        // reset applied to the core
+reg            dclo_req = 1'b0;        // a request is waiting for the bus
+reg   [3:0]    dclo_hold = 4'd8;       // minimal width of the reset, in clocks
+reg   [2:0]    idle_cnt = 3'd0;        // clocks with the bus idle, saturates at 7
+reg   [7:0]    dclo_wait = 8'd0;       // clocks the request is waiting
+assign         cyc_abort = 1'b0;
+
+always @(posedge vm_clk_p)
+begin
+   if (ras_n & cas_n)
+   begin
+      if (idle_cnt != 3'd7)
+         idle_cnt <= idle_cnt + 1'b1;
+   end
+   else
+      idle_cnt <= 3'd0;
+
+   if (dclo_cpu)
+   begin
+      dclo_wait <= 8'd0;
+      if (dclo_hold != 4'd0)
+         dclo_hold <= dclo_hold - 1'b1;
+      else
+         if (~vm_dclo)
+            dclo_cpu <= 1'b0;
+   end
+   else
+   begin
+      if (vm_dclo)
+         dclo_req <= 1'b1;
+      if (vm_dclo | dclo_req)
+      begin
+         if (dclo_wait != 8'hFF)
+            dclo_wait <= dclo_wait + 1'b1;
+         if (((idle_cnt >= 3'd1) & (idle_cnt <= 3'd3)) | (dclo_wait == 8'hFF))
+         begin
+            dclo_cpu  <= 1'b1;
+            dclo_hold <= 4'd8;
+            dclo_req  <= 1'b0;
+         end
+      end
+   end
+end
+
+`else
+//
 // Supervised cold restart
 //
 reg   [11:0]   rs_cnt = 12'd0;         // clocks since DCLO was released, BCLR still asserted
 reg            rs_arm = 1'b0;          // armed by a DCLO, disarmed when the core has started
 reg   [3:0]    rs_pulse = 4'd0;        // an extra DCLO pulse is being given
 wire           dclo_cpu = vm_dclo | (rs_pulse != 4'd0);
+assign         cyc_abort = vm_dclo;
 
 always @(posedge vm_clk_p)
 begin
@@ -157,6 +221,7 @@ begin
          end
    end
 end
+`endif
 
 //______________________________________________________________________________
 //
@@ -168,7 +233,7 @@ begin
    if (addr_ph)
       adr <= ad_out;
 
-   if (~data_ph | vm_dclo)
+   if (~data_ph | cyc_abort)
       done <= 1'b0;
    else
       if (wbm_ack)
