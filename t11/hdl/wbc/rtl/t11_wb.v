@@ -19,7 +19,8 @@
 //    combinationally from wbi_dat_i[7:0]. wbi_stb_o is asserted for the whole
 //    time SEL = 10, i.e. one clock before RAS and during it, so a vector
 //    source with one clock latency (like the wbc_vic) has the vector ready
-//    when the core takes it
+//    when the core takes it. It is asserted only for a request with an
+//    external vector (t11_virq latched by the core), see below
 //  - refresh and DMA grant (SEL = 01 / 11) are ignored
 //
 // Reset (vm_dclo, "DC low"). The T-11 core deadlocks in its start sequence if DCLO catches it while it runs
@@ -119,7 +120,21 @@ assign wbm_adr_o = adr;
 assign wbm_dat_o = ad_out;
 assign wbm_ios_o = &adr[15:13];
 
-assign wbi_stb_o = sel[1] & ~sel[0];     // starts one clock before RAS
+//
+// The core runs the interrupt acknowledge cycle (SEL = 10) for every interrupt, also for the requests with
+// the internal vector (VEC = 0, for example a timer), and ignores the vector then. A vector source that is
+// strobed by such a cycle would acknowledge, and lose, its own pending request: the cycle was not for it.
+// So the vector strobe is given only if the core latched an external vector request (VEC = 1). The core latches
+// the pins CP and VEC at the clock where its PI output is high (checked against the core's own latch registers
+// on 10000+ latches: PI is high at every latch, the last clock of PI is the one that counts).
+//
+reg            vec_lat = 1'b0;         // the core latched an external vector request
+
+always @(posedge vm_clk_p)
+   if (pi)
+      vec_lat <= t11_virq;
+
+assign wbi_stb_o = sel[1] & ~sel[0] & vec_lat;     // starts one clock before RAS
 
 assign vm_init   = ~bclr_n;
 
