@@ -22,6 +22,16 @@
 //    when the core takes it
 //  - refresh and DMA grant (SEL = 01 / 11) are ignored
 //
+// Reset (vm_dclo, "DC low"): the supply is not valid, the core is restarted cold at once and the bus
+// cycle in progress is aborted (wbm_cyc_o / wbm_stb_o are negated while vm_dclo is asserted). RAS and CAS
+// are not used for that: with SRAM there is no DRAM to refresh. The T-11 core can deadlock in its start
+// sequence when DCLO catches it while it runs the (microcoded) DRAM refresh task: that task needs CAS, the
+// core issues no CAS while its BCLR output is asserted, and BCLR is cleared only by the microcode that
+// follows the refresh task. So the cold restart is supervised: after vm_dclo is released the core has to
+// clear BCLR (vm_init) within RESTART_CLKS clocks (the normal start takes about 300), otherwise another
+// DCLO pulse of 8 clocks is given to the core, until it starts. The supervision is armed only after a
+// DCLO, so the long BCLR pulse of a RESET instruction is never taken for a deadlock.
+//
 // Interrupt inputs are the T-11 native ones (all active high):
 //    t11_halt    - supervisor exception (HLT)
 //    t11_pf      - power fail (PF)
@@ -34,6 +44,9 @@
 //______________________________________________________________________________
 //
 module t11_wb
+#(parameter
+   RESTART_CLKS = 2048           // clocks after DCLO to wait for the core to clear BCLR before another DCLO
+)
 (
    input          vm_clk_p,      // positive edge clock
    input          vm_clk_n,      // negative edge clock
@@ -84,7 +97,7 @@ assign addr_ph = ~ras_n & cas_n;
 assign data_ph = ~ras_n & ~cas_n & pi & ~sel[1];
 assign int_ph  = addr_ph & sel[1] & ~sel[0];
 
-assign wbm_cyc_o = data_ph & ~done;
+assign wbm_cyc_o = data_ph & ~done & ~vm_dclo;
 assign wbm_stb_o = wbm_cyc_o;
 assign wbm_ack   = wbm_stb_o & wbm_ack_i;
 assign wbm_we_o  = ~(wb_n[0] & wb_n[1]);
@@ -106,6 +119,47 @@ assign ad_in     = sel[1] ? {8'h00, wbi_dat_i[7:0]} : dat;
 
 //______________________________________________________________________________
 //
+// Supervised cold restart
+//
+reg   [11:0]   rs_cnt = 12'd0;         // clocks since DCLO was released, BCLR still asserted
+reg            rs_arm = 1'b0;          // armed by a DCLO, disarmed when the core has started
+reg   [3:0]    rs_pulse = 4'd0;        // an extra DCLO pulse is being given
+wire           dclo_cpu = vm_dclo | (rs_pulse != 4'd0);
+
+always @(posedge vm_clk_p)
+begin
+   if (vm_dclo)
+   begin
+      rs_arm   <= 1'b1;
+      rs_cnt   <= 12'd0;
+      rs_pulse <= 4'd0;
+   end
+   else
+   begin
+      if (rs_pulse != 4'd0)
+      begin
+         rs_pulse <= rs_pulse - 1'b1;
+         rs_cnt   <= 12'd0;
+      end
+      else
+         if (rs_arm)
+         begin
+            if (bclr_n)
+               rs_arm <= 1'b0;                              // the core has started
+            else
+               if (rs_cnt >= RESTART_CLKS)
+               begin
+                  rs_cnt   <= 12'd0;
+                  rs_pulse <= 4'd8;                         // cold restart once more
+               end
+               else
+                  rs_cnt <= rs_cnt + 1'b1;
+         end
+   end
+end
+
+//______________________________________________________________________________
+//
 always @(posedge vm_clk_p)
 begin
    //
@@ -114,7 +168,7 @@ begin
    if (addr_ph)
       adr <= ad_out;
 
-   if (~data_ph)
+   if (~data_ph | vm_dclo)
       done <= 1'b0;
    else
       if (wbm_ack)
@@ -131,7 +185,7 @@ t11 cpu
 (
    .pin_clk_p(vm_clk_p),         // processor clock, positive
    .pin_clk_n(vm_clk_n),         // processor clock, negative
-   .pin_dclo(vm_dclo),           // processor power-up
+   .pin_dclo(dclo_cpu),           // processor power-up
    .pin_bclr_n(bclr_n),          // bus clear
                                  //
    .pin_ad_in(ad_in),            // bus input
