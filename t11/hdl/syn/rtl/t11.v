@@ -23,7 +23,9 @@ module t11
    input          pin_pf_n,      // power fail notification
    input          pin_vec_n,     // vectored interrupt request
    input  [3:0]   pin_cp_n,      // coded interrupt priority
-   input  [2:0]   pin_bsel       // start address selector
+   input  [2:0]   pin_bsel,      // start address selector
+                                 //
+   output         pin_vlat       // not a pin of the chip: the VEC the core has latched (an external vector request)
 );
 
 //______________________________________________________________________________
@@ -343,6 +345,7 @@ end
 // Interrupt requests
 //
 assign pin_pi = pr;
+assign pin_vlat = vec;
 assign pi_lat = t4 & (iop[2] | iop[9]);
 
 assign pr_s0 = t2 & ~hwclr & cas;

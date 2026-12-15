@@ -124,17 +124,15 @@ assign wbm_ios_o = &adr[15:13];
 // The core runs the interrupt acknowledge cycle (SEL = 10) for every interrupt, also for the requests with
 // the internal vector (VEC = 0, for example a timer), and ignores the vector then. A vector source that is
 // strobed by such a cycle would acknowledge, and lose, its own pending request: the cycle was not for it.
-// So the vector strobe is given only if the core latched an external vector request (VEC = 1). The core latches
-// the pins CP and VEC at the clock where its PI output is high (checked against the core's own latch registers
-// on 10000+ latches: PI is high at every latch, the last clock of PI is the one that counts).
+// So the vector strobe is given only if the core latched an external vector request (VEC = 1). The core
+// latches the pins CP and VEC when it decides to look at them, which is several bus cycles before the
+// acknowledge cycle, and the pins can change in between (a request with a higher priority, or any request,
+// arrives): only the register of the core itself tells what it is going to do, so t11 gives it as pin_vlat.
+// (An earlier version sampled the pin while PI was high; that is wrong when the pin changes after the latch.)
 //
-reg            vec_lat = 1'b0;         // the core latched an external vector request
+wire           vlat;                   // the core latched an external vector request
 
-always @(posedge vm_clk_p)
-   if (pi)
-      vec_lat <= t11_virq;
-
-assign wbi_stb_o = sel[1] & ~sel[0] & vec_lat;     // starts one clock before RAS
+assign wbi_stb_o = sel[1] & ~sel[0] & vlat;        // starts one clock before RAS
 
 assign vm_init   = ~bclr_n;
 
@@ -277,6 +275,7 @@ t11 cpu
    .pin_ras_n(ras_n),            //
    .pin_cas_n(cas_n),            //
    .pin_pi(pi),                  // priority input strobe
+   .pin_vlat(vlat),              // the VEC latched by the core
                                  //
    .pin_hlt_n(~t11_halt),        // supervisor exception requests
    .pin_pf_n(~t11_pf),           // power fail notification
